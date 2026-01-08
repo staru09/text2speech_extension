@@ -44,8 +44,31 @@ function extractPageText() {
         mainContent = document.body;
     }
 
-    // Get all text-containing elements
-    const textElements = mainContent.querySelectorAll('p, h1, h2, h3, h4, h5, h6, li, blockquote, figcaption');
+    // Get all text-containing elements (expanded list for better coverage)
+    const textElements = mainContent.querySelectorAll(
+        'p, h1, h2, h3, h4, h5, h6, li, blockquote, figcaption, ' +
+        'div > text, span, td, th, pre, dd, dt, caption, label'
+    );
+
+    // Also get direct text nodes from divs that don't have nested p tags
+    const divElements = mainContent.querySelectorAll('div, section');
+    const divTexts = [];
+
+    for (const div of divElements) {
+        // Check if this div has paragraph children - if so, skip (we'll get the p tags)
+        if (div.querySelector('p')) continue;
+
+        // Check if div has meaningful direct text
+        const directText = Array.from(div.childNodes)
+            .filter(node => node.nodeType === Node.TEXT_NODE)
+            .map(node => node.textContent.trim())
+            .join(' ')
+            .trim();
+
+        if (directText.length > 20) {
+            divTexts.push({ element: div, text: directText });
+        }
+    }
 
     // Filter and collect text
     const textParts = [];
@@ -72,8 +95,8 @@ function extractPageText() {
             .replace(/\n+/g, ' ')  // Remove newlines
             .trim();
 
-        // Skip empty or very short text
-        if (text.length < 10) {
+        // Skip empty or very short text (reduced threshold)
+        if (text.length < 5) {
             continue;
         }
 
@@ -92,6 +115,14 @@ function extractPageText() {
         }
     }
 
+    // Add direct div texts that weren't covered
+    for (const { text } of divTexts) {
+        if (!seenText.has(text) && text.length >= 5) {
+            seenText.add(text);
+            textParts.push(text);
+        }
+    }
+
     // Join all text parts
     let fullText = textParts.join(' ');
 
@@ -102,8 +133,8 @@ function extractPageText() {
         .replace(/\s+\./g, '.')
         .trim();
 
-    // Limit text length to avoid API issues (roughly 5000 words)
-    const maxLength = 30000;
+    // Limit text length to avoid very long processing (increased limit)
+    const maxLength = 50000;
     if (fullText.length > maxLength) {
         fullText = fullText.substring(0, maxLength);
         // Trim to last complete sentence
