@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Article Reader</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="container">
+    <h1>🔊 Article Reader</h1>
+    
+    <div class="api-key-section">
+      <label for="apiKey">DeepGram API Key</label>
+      <input type="password" id="apiKey" placeholder="Enter your API key">
+      <button id="saveKey" class="btn-secondary">Save Key</button>
+    </div>
+    
+    <div class="controls">
+      <button id="readArticle" class="btn-primary">
+        <span>📖</span> Read Article
+      </button>
+      <button id="stopReading" class="btn-stop" disabled>
+        <span>⏹️</span> Stop
+      </button>
+    </div>
+    
+    <div id="status" class="status">Ready to read</div>
+  </div>
+  
+  <script src="popup.js"></script>
+</body>
+</html>
