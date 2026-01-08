@@ -1,10 +1,15 @@
 // Background service worker for handling TTS API calls and audio playback
 
 let isPlaying = false;
+let isPaused = false;
 let currentChunkIndex = 0;
 let totalChunks = 0;
 let stopRequested = false;
 let resolveAudioPlayback = null;
+
+// Store chunks and API key for resume functionality
+let savedChunks = [];
+let savedApiKey = '';
 
 // DeepGram TTS has a 2000 character limit per request - use 1800 for safety
 const MAX_CHUNK_SIZE = 1800;
@@ -15,7 +20,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         handlePlayAudio(message.text, message.apiKey)
             .then(result => sendResponse(result))
             .catch(error => sendResponse({ success: false, error: error.message }));
-        return true; // Keep message channel open for async response
+        return true;
+    }
+
+    if (message.action === 'resumeAudio') {
+        handleResumeAudio()
+            .then(result => sendResponse(result))
+            .catch(error => sendResponse({ success: false, error: error.message }));
+        return true;
+    }
+
+    if (message.action === 'pauseAudio') {
+        console.log('[Article Reader] Pause requested from popup');
+        pauseAudio();
+        sendResponse({ success: true });
+        return true;
     }
 
     if (message.action === 'stopAudio') {
@@ -28,8 +47,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.action === 'getPlaybackStatus') {
         sendResponse({
             isPlaying: isPlaying,
+            isPaused: isPaused,
             currentChunk: currentChunkIndex,
-            totalChunks: totalChunks
+            totalChunks: totalChunks,
+            canResume: isPaused && savedChunks.length > 0
         });
         return true;
     }
@@ -37,22 +58,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 /**
  * Split text into individual sentences for natural pauses
- * Each sentence becomes its own chunk to create proper reading rhythm
  */
 function splitTextIntoChunks(text, maxSize = MAX_CHUNK_SIZE) {
     const trimmedText = text.trim();
 
-    // Split by sentence boundaries: period, exclamation, or question mark 
-    // followed by space or end of string. Preserves the punctuation.
     const sentenceRegex = /[^.!?]*[.!?]+(?:\s+|$)/g;
     const rawSentences = trimmedText.match(sentenceRegex) || [];
 
-    // Clean up sentences and filter empty ones
     const sentences = rawSentences
         .map(s => s.trim())
         .filter(s => s.length > 0);
 
-    // If regex didn't match anything (no proper punctuation), fall back to the whole text
     if (sentences.length === 0 && trimmedText.length > 0) {
         sentences.push(trimmedText);
     }
@@ -60,11 +76,9 @@ function splitTextIntoChunks(text, maxSize = MAX_CHUNK_SIZE) {
     const chunks = [];
 
     for (const sentence of sentences) {
-        // If sentence is within limit, add it as its own chunk
         if (sentence.length <= maxSize) {
             chunks.push(sentence);
         } else {
-            // Rare case: very long sentence - split at clause boundaries or spaces
             let remaining = sentence;
             while (remaining.length > 0) {
                 if (remaining.length <= maxSize) {
@@ -72,7 +86,6 @@ function splitTextIntoChunks(text, maxSize = MAX_CHUNK_SIZE) {
                     break;
                 }
 
-                // Try to break at clause boundary (comma, semicolon, colon)
                 let breakPoint = -1;
                 const clauseBreaks = [', ', '; ', ': ', ' - '];
 
@@ -83,11 +96,10 @@ function splitTextIntoChunks(text, maxSize = MAX_CHUNK_SIZE) {
                     }
                 }
 
-                // Fall back to space if no clause boundary found
                 if (breakPoint <= 0) {
                     breakPoint = remaining.lastIndexOf(' ', maxSize);
                     if (breakPoint <= 0) {
-                        breakPoint = maxSize; // Force break if no space
+                        breakPoint = maxSize;
                     }
                 }
 
@@ -102,17 +114,16 @@ function splitTextIntoChunks(text, maxSize = MAX_CHUNK_SIZE) {
 }
 
 /**
- * Handle the TTS request and audio playback
+ * Handle new TTS request - starts fresh
  */
 async function handlePlayAudio(text, apiKey) {
     // Stop any currently playing audio first
     stopAudio();
-
-    // Wait a bit for stop to complete
     await new Promise(resolve => setTimeout(resolve, 100));
 
-    // Reset state
+    // Reset all state
     stopRequested = false;
+    isPaused = false;
     currentChunkIndex = 0;
 
     if (!text || text.trim().length === 0) {
@@ -123,45 +134,72 @@ async function handlePlayAudio(text, apiKey) {
         return { success: false, error: 'No API key provided' };
     }
 
-    // Split text into chunks
-    const chunks = splitTextIntoChunks(text);
-    totalChunks = chunks.length;
+    // Split text into chunks and save for potential resume
+    savedChunks = splitTextIntoChunks(text);
+    savedApiKey = apiKey;
+    totalChunks = savedChunks.length;
 
-    console.log('[Article Reader] Starting playback of', chunks.length, 'chunks');
-    console.log('[Article Reader] Total text length:', text.length);
+    console.log('[Article Reader] Starting playback of', savedChunks.length, 'chunks');
 
-    // Start async playback
-    processChunksAsync(chunks, apiKey);
+    // Start async playback from beginning
+    processChunksAsync(0);
 
-    // Return immediately with success and chunk info
-    return { success: true, totalChunks: chunks.length };
+    return { success: true, totalChunks: savedChunks.length };
 }
 
 /**
- * Process chunks asynchronously
+ * Handle resume - continues from paused position
  */
-async function processChunksAsync(chunks, apiKey) {
+async function handleResumeAudio() {
+    if (!isPaused || savedChunks.length === 0) {
+        return { success: false, error: 'Nothing to resume' };
+    }
+
+    console.log('[Article Reader] Resuming from chunk', currentChunkIndex + 1, 'of', savedChunks.length);
+
+    // Reset flags for resume
+    stopRequested = false;
+    isPaused = false;
+
+    // Resume from current position
+    processChunksAsync(currentChunkIndex);
+
+    return {
+        success: true,
+        totalChunks: savedChunks.length,
+        currentChunk: currentChunkIndex
+    };
+}
+
+/**
+ * Process chunks asynchronously starting from a specific index
+ */
+async function processChunksAsync(startIndex) {
     try {
-        for (let i = 0; i < chunks.length; i++) {
-            // Check if stop was requested
+        for (let i = startIndex; i < savedChunks.length; i++) {
+            // Check if pause or stop was requested
             if (stopRequested) {
                 console.log('[Article Reader] Stop requested, aborting playback');
-                notifyPopup('playbackStopped');
+                if (isPaused) {
+                    notifyPopup('playbackPaused');
+                } else {
+                    notifyPopup('playbackStopped');
+                }
                 return;
             }
 
             currentChunkIndex = i;
-            const chunk = chunks[i];
-            console.log(`[Article Reader] Processing chunk ${i + 1}/${chunks.length}, length: ${chunk.length}`);
+            const chunk = savedChunks[i];
+            console.log(`[Article Reader] Processing chunk ${i + 1}/${savedChunks.length}`);
 
             // Notify popup of progress
-            notifyPopup('chunkProgress', null, i, chunks.length);
+            notifyPopup('chunkProgress', null, i, savedChunks.length);
 
             // Make request to DeepGram TTS API
             const response = await fetch('https://api.deepgram.com/v1/speak?model=aura-asteria-en', {
                 method: 'POST',
                 headers: {
-                    'Authorization': `Token ${apiKey}`,
+                    'Authorization': `Token ${savedApiKey}`,
                     'Content-Type': 'application/json'
                 },
                 body: JSON.stringify({ text: chunk })
@@ -169,8 +207,12 @@ async function processChunksAsync(chunks, apiKey) {
 
             // Check stop again after fetch
             if (stopRequested) {
-                console.log('[Article Reader] Stop requested after fetch, aborting');
-                notifyPopup('playbackStopped');
+                console.log('[Article Reader] Stop requested after fetch');
+                if (isPaused) {
+                    notifyPopup('playbackPaused');
+                } else {
+                    notifyPopup('playbackStopped');
+                }
                 return;
             }
 
@@ -179,25 +221,17 @@ async function processChunksAsync(chunks, apiKey) {
                 console.error('[Article Reader] API Error:', response.status, errorText);
 
                 let errorMsg = `API Error: ${response.status}`;
-                if (response.status === 401) {
-                    errorMsg = 'Invalid API key';
-                } else if (response.status === 402) {
-                    errorMsg = 'API quota exceeded';
-                } else if (response.status === 400) {
-                    errorMsg = 'Bad request';
-                } else if (response.status === 413) {
-                    errorMsg = 'Text too long';
-                }
+                if (response.status === 401) errorMsg = 'Invalid API key';
+                else if (response.status === 402) errorMsg = 'API quota exceeded';
+                else if (response.status === 400) errorMsg = 'Bad request';
+                else if (response.status === 413) errorMsg = 'Text too long';
 
                 notifyPopup('playbackError', errorMsg);
                 return;
             }
 
-            // Get audio blob from response
+            // Get audio blob and convert to base64
             const audioBlob = await response.blob();
-            console.log('[Article Reader] Received audio blob, size:', audioBlob.size);
-
-            // Convert blob to base64
             const arrayBuffer = await audioBlob.arrayBuffer();
             const base64Audio = btoa(
                 new Uint8Array(arrayBuffer).reduce((data, byte) => data + String.fromCharCode(byte), '')
@@ -208,14 +242,21 @@ async function processChunksAsync(chunks, apiKey) {
 
             // Check stop again after playback
             if (stopRequested) {
-                console.log('[Article Reader] Stop requested after playback, aborting');
-                notifyPopup('playbackStopped');
+                console.log('[Article Reader] Stop requested after playback');
+                if (isPaused) {
+                    notifyPopup('playbackPaused');
+                } else {
+                    notifyPopup('playbackStopped');
+                }
                 return;
             }
         }
 
         // All chunks played successfully
         isPlaying = false;
+        isPaused = false;
+        savedChunks = [];
+        savedApiKey = '';
         console.log('[Article Reader] Playback completed');
         notifyPopup('playbackEnded');
 
@@ -227,10 +268,9 @@ async function processChunksAsync(chunks, apiKey) {
 }
 
 /**
- * Create offscreen document for audio playback and wait for completion
+ * Create offscreen document for audio playback
  */
 async function playAudioInOffscreenAndWait(base64Audio, mimeType) {
-    // Check if offscreen document already exists
     const existingContexts = await chrome.runtime.getContexts({
         contextTypes: ['OFFSCREEN_DOCUMENT'],
         documentUrls: [chrome.runtime.getURL('offscreen.html')]
@@ -244,7 +284,6 @@ async function playAudioInOffscreenAndWait(base64Audio, mimeType) {
         });
     }
 
-    // Create a promise that resolves when audio finishes
     return new Promise((resolve) => {
         resolveAudioPlayback = resolve;
         isPlaying = true;
@@ -258,38 +297,63 @@ async function playAudioInOffscreenAndWait(base64Audio, mimeType) {
 }
 
 /**
- * Stop currently playing audio
+ * Pause audio - saves position for resume
  */
-function stopAudio() {
-    console.log('[Article Reader] Stopping audio playback');
+function pauseAudio() {
+    console.log('[Article Reader] Pausing audio playback at chunk', currentChunkIndex + 1);
     isPlaying = false;
+    isPaused = true;
     stopRequested = true;
 
-    // Resolve any pending audio promise to break the loop
+    // Resolve any pending audio promise
     if (resolveAudioPlayback) {
         resolveAudioPlayback();
         resolveAudioPlayback = null;
     }
 
-    // Send stop message to offscreen document
-    chrome.runtime.sendMessage({ action: 'stopInOffscreen' }).catch(() => {
-        // Offscreen document might not exist, that's okay
-    });
+    // Pause current audio (not stop - so it stops immediately)
+    chrome.runtime.sendMessage({ action: 'pauseInOffscreen' }).catch(() => { });
+}
+
+/**
+ * Stop audio - clears everything
+ */
+function stopAudio() {
+    console.log('[Article Reader] Stopping audio playback');
+    isPlaying = false;
+    isPaused = false;
+    stopRequested = true;
+
+    // Clear saved state
+    savedChunks = [];
+    savedApiKey = '';
+    currentChunkIndex = 0;
+    totalChunks = 0;
+
+    // Resolve any pending audio promise
+    if (resolveAudioPlayback) {
+        resolveAudioPlayback();
+        resolveAudioPlayback = null;
+    }
+
+    // Stop current audio
+    chrome.runtime.sendMessage({ action: 'stopInOffscreen' }).catch(() => { });
 }
 
 // Listen for playback events from offscreen document
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.action === 'audioEnded') {
         console.log('[Article Reader] Chunk audio ended');
-        // Resolve the promise to allow next chunk to play
         if (resolveAudioPlayback) {
             resolveAudioPlayback();
             resolveAudioPlayback = null;
         }
+    } else if (message.action === 'audioPaused') {
+        console.log('[Article Reader] Audio paused');
+        // Audio was paused - the loop will handle notifying the popup
     } else if (message.action === 'audioError') {
         console.log('[Article Reader] Audio error:', message.error);
         isPlaying = false;
-        // Resolve the promise even on error
         if (resolveAudioPlayback) {
             resolveAudioPlayback();
             resolveAudioPlayback = null;
@@ -299,24 +363,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 /**
- * Send message to popup (if open)
+ * Send message to popup
  */
 function notifyPopup(action, error = null, currentChunk = null, totalChunksVal = null) {
     const message = {
         action: action,
-        error: error
+        error: error,
+        isPaused: isPaused
     };
 
-    if (currentChunk !== null) {
-        message.currentChunk = currentChunk;
-    }
-    if (totalChunksVal !== null) {
-        message.totalChunks = totalChunksVal;
-    }
+    if (currentChunk !== null) message.currentChunk = currentChunk;
+    if (totalChunksVal !== null) message.totalChunks = totalChunksVal;
 
-    chrome.runtime.sendMessage(message).catch(() => {
-        // Popup might be closed, that's okay
-    });
+    chrome.runtime.sendMessage(message).catch(() => { });
 }
 
 console.log('[Article Reader] Background service worker loaded');

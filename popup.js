@@ -2,7 +2,6 @@
 const apiKeyInput = document.getElementById('apiKey');
 const saveKeyBtn = document.getElementById('saveKey');
 const playPauseBtn = document.getElementById('playPauseBtn');
-// Stop functionality now handled by play/pause button
 const prevChunkBtn = document.getElementById('prevChunk');
 const nextChunkBtn = document.getElementById('nextChunk');
 const settingsBtn = document.getElementById('settingsBtn');
@@ -17,6 +16,7 @@ const pauseIcon = document.getElementById('pauseIcon');
 
 // State
 let isPlaying = false;
+let isPaused = false;
 let totalChunks = 0;
 let currentChunk = 0;
 
@@ -34,14 +34,22 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Check if currently playing
+  // Check current playback status
   chrome.runtime.sendMessage({ action: 'getPlaybackStatus' }, (response) => {
-    if (response && response.isPlaying) {
-      setPlayingState(true);
-      currentChunk = response.currentChunk || 0;
-      totalChunks = response.totalChunks || 0;
-      updateProgress();
-      updateStatus('Playing...', 'playing');
+    if (response) {
+      if (response.isPlaying) {
+        setPlayingState(true, false);
+        currentChunk = response.currentChunk || 0;
+        totalChunks = response.totalChunks || 0;
+        updateProgress();
+        updateStatus('Playing...', 'playing');
+      } else if (response.isPaused && response.canResume) {
+        setPlayingState(false, true);
+        currentChunk = response.currentChunk || 0;
+        totalChunks = response.totalChunks || 0;
+        updateProgress();
+        updateStatus('Paused - tap to resume', '');
+      }
     }
   });
 });
@@ -73,21 +81,38 @@ saveKeyBtn.addEventListener('click', () => {
   });
 });
 
-// Play/Pause button click - toggles between play and stop
+// Play/Pause button click
 playPauseBtn.addEventListener('click', async () => {
+  // If currently playing, pause it
   if (isPlaying) {
-    // Stop playback
-    console.log('[Popup] Stopping playback');
-    chrome.runtime.sendMessage({ action: 'stopAudio' }, (response) => {
-      console.log('[Popup] Stop response:', response);
-      setPlayingState(false);
-      resetProgress();
-      updateStatus('Stopped', '');
+    console.log('[Popup] Pausing playback');
+    chrome.runtime.sendMessage({ action: 'pauseAudio' }, (response) => {
+      console.log('[Popup] Pause response:', response);
+      setPlayingState(false, true);
+      updateStatus('Paused - tap to resume', '');
     });
     return;
   }
 
-  // Check for API key
+  // If paused, resume from where we left off
+  if (isPaused) {
+    console.log('[Popup] Resuming playback');
+    updateStatus('Resuming...', '');
+
+    chrome.runtime.sendMessage({ action: 'resumeAudio' }, (response) => {
+      console.log('[Popup] Resume response:', response);
+      if (response && response.success) {
+        setPlayingState(true, false);
+        updateStatus('Playing...', 'playing');
+      } else {
+        updateStatus(response?.error || 'Failed to resume', 'error');
+        setPlayingState(false, false);
+      }
+    });
+    return;
+  }
+
+  // Otherwise, start fresh playback
   const result = await chrome.storage.local.get(['deepgramApiKey']);
 
   if (!result.deepgramApiKey) {
@@ -100,7 +125,6 @@ playPauseBtn.addEventListener('click', async () => {
   playPauseBtn.disabled = true;
 
   try {
-    // Get the active tab
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
 
     if (!tab) {
@@ -131,7 +155,6 @@ playPauseBtn.addEventListener('click', async () => {
         if (response && response.text) {
           updateStatus('Starting playback...', '');
 
-          // Send text to background script for TTS
           chrome.runtime.sendMessage({
             action: 'playAudio',
             text: response.text,
@@ -140,7 +163,7 @@ playPauseBtn.addEventListener('click', async () => {
             if (audioResponse && audioResponse.success) {
               totalChunks = audioResponse.totalChunks || 1;
               currentChunk = 0;
-              setPlayingState(true);
+              setPlayingState(true, false);
               updateProgress();
               updateStatus('Playing...', 'playing');
             } else {
@@ -162,8 +185,6 @@ playPauseBtn.addEventListener('click', async () => {
   }
 });
 
-// Stop is now handled by the play/pause button above
-
 // Previous/Next chunk buttons (for future implementation)
 prevChunkBtn.addEventListener('click', () => {
   // TODO: Implement skip to previous chunk
@@ -178,19 +199,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   console.log('[Popup] Received message:', message);
 
   if (message.action === 'playbackEnded') {
-    setPlayingState(false);
+    setPlayingState(false, false);
     progressFill.style.width = '100%';
     updateStatus('Finished', 'success');
   } else if (message.action === 'playbackError') {
-    setPlayingState(false);
+    setPlayingState(false, false);
     resetProgress();
     updateStatus(message.error || 'Playback error', 'error');
   } else if (message.action === 'chunkProgress') {
     currentChunk = message.currentChunk;
     totalChunks = message.totalChunks;
     updateProgress();
+  } else if (message.action === 'playbackPaused') {
+    setPlayingState(false, true);
+    updateStatus('Paused - tap to resume', '');
   } else if (message.action === 'playbackStopped') {
-    setPlayingState(false);
+    setPlayingState(false, false);
     resetProgress();
     updateStatus('Stopped', '');
   }
@@ -206,17 +230,20 @@ function updateStatus(text, type) {
 }
 
 // Helper function to set playing state
-function setPlayingState(playing) {
+function setPlayingState(playing, paused) {
   isPlaying = playing;
+  isPaused = paused;
   playPauseBtn.disabled = false;
   prevChunkBtn.disabled = true; // Not implemented yet
   nextChunkBtn.disabled = true; // Not implemented yet
 
   if (playing) {
+    // Playing - show pause icon
     playIcon.classList.add('hidden');
     pauseIcon.classList.remove('hidden');
     playPauseBtn.classList.add('playing');
   } else {
+    // Not playing - show play icon
     playIcon.classList.remove('hidden');
     pauseIcon.classList.add('hidden');
     playPauseBtn.classList.remove('playing');

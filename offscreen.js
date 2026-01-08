@@ -12,6 +12,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return true;
     }
 
+    if (message.action === 'pauseInOffscreen') {
+        pauseAudio();
+        sendResponse({ success: true });
+        return true;
+    }
+
     if (message.action === 'stopInOffscreen') {
         stopAudio();
         sendResponse({ success: true });
@@ -80,10 +86,24 @@ function playAudioFromBase64(base64Audio, mimeType) {
 }
 
 /**
- * Stop current audio playback
+ * Pause current audio playback (keeps audio loaded)
+ */
+function pauseAudio() {
+    if (currentAudio) {
+        console.log('[Article Reader] Pausing audio');
+        currentAudio.pause();
+        // Don't cleanup - we want to keep the audio for potential resume
+        // But we need to notify that audio "ended" so the background can move on
+        chrome.runtime.sendMessage({ action: 'audioPaused' });
+    }
+}
+
+/**
+ * Stop current audio playback (full cleanup)
  */
 function stopAudio() {
     if (currentAudio) {
+        console.log('[Article Reader] Stopping audio');
         currentAudio.pause();
         currentAudio.currentTime = 0;
         cleanup();
@@ -104,4 +124,3 @@ function cleanup() {
 }
 
 console.log('[Article Reader] Offscreen audio script loaded');
-
